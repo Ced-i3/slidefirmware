@@ -24,8 +24,10 @@
 #include "freertos/task.h"
 #include "sdmmc_cmd.h"
 #include "slide_alerts.h"
+#include "slide_gsm.h"
 #include "slide_gps.h"
 #include "slide_network.h"
+#include "slide_uploader.h"
 
 // ----------------------------- Pin map ------------------------------------
 
@@ -101,7 +103,7 @@
 #define SD_MOUNT_POINT             "/sdcard"
 #define SD_SPI_FREQUENCY_KHZ       4000U
 
-#define SAMPLE_PERIOD_MS           5000
+#define SAMPLE_PERIOD_MS           2500
 #define SLIDE_ENABLE_SD_LOGGING    0  // Deferred for this firmware phase.
 #define TAG                        "SLIDE"
 
@@ -722,7 +724,7 @@ static esp_err_t update_lcd(const system_state_t *state,
             (void)snprintf(line1, sizeof(line1), "T:ERR H:ERR");
         }
         (void)snprintf(line2, sizeof(line2), "%s",
-                       state->environment_sampled ? "ENV 5s UPDATE" : "Please wait...");
+                       state->environment_sampled ? "ENV 2.5s UPDATE" : "Please wait...");
     } else if (page == 1) {
         if (!state->environment_sampled) {
             (void)snprintf(line1, sizeof(line1), "ADC INITIALIZING");
@@ -1192,6 +1194,49 @@ size_t slide_dashboard_json(char *buffer, size_t capacity, const char *section)
             state.mpu_identity == MPU6500_ID ? "MPU-6500" :
             state.mpu_identity == MPU6050_ID ? "MPU-6050" : "UNKNOWN",
             state.lcd_online ? "ONLINE" : "OFFLINE", warning.gps_status);
+    } else if (strcmp(section, "telemetry_readings") == 0) {
+        slide_alerts_data_snapshot_t alerts;
+        slide_alerts_data_snapshot(&alerts);
+        const bool mpu_fresh = state.mpu_status == MPU_ONLINE && state.mpu.valid &&
+            state.mpu_last_success_us > 0 && now >= state.mpu_last_success_us &&
+            now - state.mpu_last_success_us <= 1000000LL;
+        char soil[16], rain[16], temp[16], humidity[16];
+        char accel_json[88], gyro_json[88];
+        char pitch[24], roll[24], tilt[24], soil_wetness[24], rain_wetness[24];
+        if (env->soil_valid) snprintf(soil, sizeof(soil), "%d", env->soil_adc); else strcpy(soil, "null");
+        if (env->rain_valid) snprintf(rain, sizeof(rain), "%d", env->rain_adc); else strcpy(rain, "null");
+        if (env->dht_valid) {
+            snprintf(temp, sizeof(temp), "%d", env->temperature_c);
+            snprintf(humidity, sizeof(humidity), "%d", env->humidity_pct);
+        } else { strcpy(temp, "null"); strcpy(humidity, "null"); }
+        if (mpu_fresh) {
+            snprintf(accel_json, sizeof(accel_json), "[%.3f,%.3f,%.3f]",
+                     state.mpu.accel_g[0], state.mpu.accel_g[1], state.mpu.accel_g[2]);
+            snprintf(gyro_json, sizeof(gyro_json), "[%.2f,%.2f,%.2f]",
+                     state.mpu.gyro_dps[0], state.mpu.gyro_dps[1], state.mpu.gyro_dps[2]);
+        } else {
+            strcpy(accel_json, "null"); strcpy(gyro_json, "null");
+        }
+        if (mpu_fresh && state.mpu.angles_valid) {
+            snprintf(pitch, sizeof(pitch), "%.1f", state.mpu.pitch_deg);
+            snprintf(roll, sizeof(roll), "%.1f", state.mpu.roll_deg);
+        } else { strcpy(pitch, "null"); strcpy(roll, "null"); }
+        if (alerts.tilt_valid && isfinite(alerts.tilt_deg))
+            snprintf(tilt, sizeof(tilt), "%.2f", alerts.tilt_deg);
+        else strcpy(tilt, "null");
+        if (env->soil_valid && alerts.adc_valid[0] && isfinite(alerts.adc_wetness[0]))
+            snprintf(soil_wetness, sizeof(soil_wetness), "%.1f", alerts.adc_wetness[0]);
+        else strcpy(soil_wetness, "null");
+        if (env->rain_valid && alerts.adc_valid[1] && isfinite(alerts.adc_wetness[1]))
+            snprintf(rain_wetness, sizeof(rain_wetness), "%.1f", alerts.adc_wetness[1]);
+        else strcpy(rain_wetness, "null");
+        n = snprintf(buffer, capacity,
+            "{\"soil_adc_raw\":%s,\"rain_adc_raw\":%s,\"temperature_c\":%s,\"humidity_pct\":%s,"
+            "\"accel_g\":%s,\"gyro_dps\":%s,"
+            "\"pitch_deg\":%s,\"roll_deg\":%s,\"relative_tilt_deg\":%s,"
+            "\"soil_wetness_pct\":%s,\"rain_wetness_pct\":%s}",
+            soil, rain, temp, humidity, accel_json, gyro_json,
+            pitch, roll, tilt, soil_wetness, rain_wetness);
     } else if (strcmp(section, "alerts") == 0) {
         return slide_alerts_json(buffer, capacity, section);
     }
@@ -1245,10 +1290,17 @@ static void lcd_task(void *arg)
             slide_alerts_snapshot(&warning);
             slide_network_lcd_t network;
             slide_network_lcd_snapshot(&network);
-            const unsigned page_count = network.setup_active ? 6 : 4;
+            const unsigned page_count = network.setup_active ? 7 : 5;
             const unsigned page = (unsigned)((esp_timer_get_time() / 1000 / LCD_PAGE_MS) % page_count);
             esp_err_t err;
-            if ((warning.active_id || warning.calibrating) && page < 4) {
+            if (page == page_count - 1) {
+                slide_gsm_health_t gsm;
+                slide_gsm_health(&gsm);
+                char second[17];
+                snprintf(second, sizeof(second), "Q:%u CSQ:%d", gsm.queued, gsm.signal);
+                err = lcd_write_line(0, gsm.status);
+                if (err == ESP_OK) err = lcd_write_line(1, second);
+            } else if ((warning.active_id || warning.calibrating) && page < 4) {
                 char first[17], second[17];
                 if (warning.calibrating) snprintf(first, sizeof(first), "MPU CALIBRATING");
                 else snprintf(first, sizeof(first), "%.5s %.8s", warning.active_sensor, warning.active_level);
@@ -1337,6 +1389,20 @@ static void log_sample(const system_state_t *state)
     ESP_LOGI(TAG, "-----------------------------");
 }
 
+void slide_gsm_sensor_summary(char *out, unsigned capacity)
+{
+    const system_state_t state = snapshot_state();
+    const sensor_sample_t *s = &state.environment;
+    char soil[8] = "?", rain[8] = "?", temp[8] = "?", humidity[8] = "?";
+    if (state.environment_sampled && s->soil_valid) snprintf(soil, sizeof(soil), "%d", s->soil_adc);
+    if (state.environment_sampled && s->rain_valid) snprintf(rain, sizeof(rain), "%d", s->rain_adc);
+    if (state.environment_sampled && s->dht_valid) {
+        snprintf(temp, sizeof(temp), "%d", s->temperature_c);
+        snprintf(humidity, sizeof(humidity), "%d", s->humidity_pct);
+    }
+    snprintf(out, capacity, "S:%s R:%s T:%sC H:%s%%", soil, rain, temp, humidity);
+}
+
 static void diagnostics_task(void *arg)
 {
     (void)arg;
@@ -1344,6 +1410,11 @@ static void diagnostics_task(void *arg)
     while (true) {
         const system_state_t snapshot = snapshot_state();
         log_sample(&snapshot);
+        slide_gsm_health_t gsm;
+        slide_gsm_health(&gsm);
+        ESP_LOGI(TAG, "GSM: %s CSQ=%d queue=%u dropped=%lu accepted=%lu failed=%lu uncertain=%lu",
+                 gsm.status, gsm.signal, gsm.queued, (unsigned long)gsm.dropped,
+                 (unsigned long)gsm.accepted, (unsigned long)gsm.failed, (unsigned long)gsm.uncertain);
         slide_alert_snapshot_t warning;
         slide_alerts_snapshot(&warning);
         ESP_LOGI(TAG, "Experimental TEST MODE=%s, baseline=%s, relative tilt=%s%.2f deg, active=%s",
@@ -1378,7 +1449,9 @@ void app_main(void)
     }
 
     slide_network_start();
-    if (!slide_alerts_init()) ESP_LOGE(TAG, "Alert state allocation failed; experimental alerts unavailable");
+    const bool alerts_ready = slide_alerts_init();
+    slide_gsm_start();
+    if (!alerts_ready) ESP_LOGE(TAG, "Alert state allocation failed; telemetry uploader will remain disabled");
     init_adc();
     const bool dht_ready = init_dht11();
     const bool bus_ready = init_i2c_bus();
@@ -1407,4 +1480,5 @@ void app_main(void)
     if (xTaskCreate(alert_task, "alert_task", 6144, NULL, 4, NULL) != pdPASS)
         ESP_LOGE(TAG, "Alert evaluation task creation failed");
     slide_gps_start();
+    if (alerts_ready) slide_uploader_start();
 }

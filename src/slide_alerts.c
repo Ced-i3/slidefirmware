@@ -1,4 +1,5 @@
 #include "slide_alerts.h"
+#include "slide_gsm.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -14,6 +15,7 @@
 
 #define TAG "SLIDE_ALERT"
 #define HISTORY_SIZE 12
+#define DELIVERY_QUEUE_SIZE 24
 #define GPS_FRESH_US 15000000LL
 #define MOTION_FRESH_US 1000000LL
 #define CALIBRATE_US 10000000LL
@@ -37,6 +39,7 @@ typedef struct {
 
 typedef struct {
     uint32_t id;
+    uint32_t revision;
     char severity[12];
     char sensor[12];
     float value, threshold;
@@ -72,15 +75,66 @@ typedef struct {
     int64_t adc_since[2], adc_clear_since[2];
     event_t events[HISTORY_SIZE];
     unsigned event_count;
+    slide_alert_event_t delivery_queue[DELIVERY_QUEUE_SIZE];
+    unsigned delivery_head, delivery_count;
+    uint32_t delivery_discarded;
     uint32_t next_id, active_tilt_id, active_adc_id[2], active_mpu_health_id;
 } alerts_t;
 
 static alerts_t s;
 static SemaphoreHandle_t s_nvs_lock;
+static slide_alert_event_notify_fn s_event_notify;
 static event_t *find_event(uint32_t id);
 static event_t *new_event(const char *sensor, const char *severity, float value,
                           float threshold, unsigned duration, bool simulated, int64_t now);
 static void resolve(uint32_t *id, int64_t now);
+
+static void copy_event(const event_t *source, slide_alert_event_t *destination)
+{
+    memset(destination, 0, sizeof(*destination));
+    destination->id = source->id;
+    destination->revision = source->revision;
+    snprintf(destination->severity, sizeof(destination->severity), "%s", source->severity);
+    snprintf(destination->sensor, sizeof(destination->sensor), "%s", source->sensor);
+    destination->value = source->value;
+    destination->threshold = source->threshold;
+    destination->duration_s = source->duration_s;
+    destination->created_s = source->created_s;
+    destination->resolved_s = source->resolved_s;
+    destination->simulated = source->simulated;
+    destination->resolved = source->resolved;
+    destination->latitude = source->latitude;
+    destination->longitude = source->longitude;
+    destination->satellites = source->satellites;
+    destination->fix_age_s = source->fix_age_s;
+    snprintf(destination->gps_status, sizeof(destination->gps_status), "%s", source->gps_status);
+}
+
+static void event_changed(event_t *event)
+{
+    slide_alert_event_t snapshot;
+    copy_event(event, &snapshot);
+    slide_gsm_alert(&snapshot);
+    for (unsigned i = 0; i < s.delivery_count; ++i) {
+        unsigned index = (s.delivery_head + i) % DELIVERY_QUEUE_SIZE;
+        if (s.delivery_queue[index].id == snapshot.id) {
+            s.delivery_queue[index] = snapshot;
+            if (s_event_notify) s_event_notify();
+            return;
+        }
+    }
+    if (s.delivery_count == DELIVERY_QUEUE_SIZE) {
+        s.delivery_head = (s.delivery_head + 1) % DELIVERY_QUEUE_SIZE;
+        --s.delivery_count;
+        if (s.delivery_discarded < UINT32_MAX) ++s.delivery_discarded;
+        ESP_LOGE(TAG, "Event delivery queue full; oldest undelivered event discarded (total %lu)",
+                 (unsigned long)s.delivery_discarded);
+    }
+    unsigned tail = (s.delivery_head + s.delivery_count) % DELIVERY_QUEUE_SIZE;
+    s.delivery_queue[tail] = snapshot;
+    ++s.delivery_count;
+    if (s_event_notify) s_event_notify();
+}
 
 static float clampf(float x, float low, float high)
 {
@@ -212,8 +266,12 @@ void slide_alerts_mpu_health(bool offline, bool unsupported)
         ESP_LOGW(TAG, "MPU equipment event: %s", unsupported ? "unsupported identity" : "disconnected");
     } else if ((offline || unsupported) && s.active_mpu_health_id) {
         event_t *event = find_event(s.active_mpu_health_id);
-        if (event) snprintf(event->sensor, sizeof(event->sensor), "%s",
-                            unsupported ? "MPU_ID" : "MPU_OFFLINE");
+        const char *sensor = unsupported ? "MPU_ID" : "MPU_OFFLINE";
+        if (event && strcmp(event->sensor, sensor) != 0) {
+            snprintf(event->sensor, sizeof(event->sensor), "%s", sensor);
+            ++event->revision;
+            event_changed(event);
+        }
     } else if (!offline && !unsupported && s.active_mpu_health_id) {
         resolve(&s.active_mpu_health_id, esp_timer_get_time());
     }
@@ -256,6 +314,7 @@ static event_t *new_event(const char *sensor, const char *severity, float value,
     event_t *event = &s.events[s.event_count++];
     memset(event, 0, sizeof(*event));
     event->id = ++s.next_id;
+    event->revision = 1;
     snprintf(event->sensor, sizeof(event->sensor), "%s", sensor);
     snprintf(event->severity, sizeof(event->severity), "%s", severity);
     event->value = value; event->threshold = threshold;
@@ -273,6 +332,7 @@ static event_t *new_event(const char *sensor, const char *severity, float value,
              simulated ? "SIMULATED " : "", severity, (unsigned long)event->id,
              sensor, value, threshold, duration, event->gps_status,
              (long long)event->fix_age_s);
+    event_changed(event);
     return event;
 }
 
@@ -282,6 +342,8 @@ static void resolve(uint32_t *id, int64_t now)
     if (event && !event->resolved) {
         event->resolved = true;
         event->resolved_s = now / 1000000;
+        ++event->revision;
+        event_changed(event);
         ESP_LOGI(TAG, "Event #%lu resolved", (unsigned long)event->id);
     }
     *id = 0;
@@ -406,6 +468,8 @@ void slide_alerts_evaluate(void)
                 snprintf(active->severity, sizeof(active->severity), "%s", levels[qualified]);
                 active->value = s.tilt_deg; active->threshold = s.config.tilt_threshold[qualified];
                 active->duration_s = s.config.tilt_seconds[qualified];
+                ++active->revision;
+                event_changed(active);
             }
         }
         if (s.active_tilt_id && s.tilt_deg < 2.0f) {
@@ -471,6 +535,92 @@ void slide_alerts_snapshot(slide_alert_snapshot_t *out)
     xSemaphoreGive(s.lock);
 }
 
+void slide_alerts_set_event_notify(slide_alert_event_notify_fn notify)
+{
+    s_event_notify = notify;
+}
+
+void slide_alerts_data_snapshot(slide_alerts_data_snapshot_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->satellites = -1;
+    out->fix_age_s = -1;
+    if (!s.lock) return;
+    const int64_t now = esp_timer_get_time();
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    out->baseline_valid = s.config.baseline_valid;
+    out->calibrating = s.calibrating;
+    out->test_mode = s.test_mode;
+    out->tilt_valid = s.tilt_valid;
+    out->tilt_deg = s.tilt_deg;
+    memcpy(out->gyro_bias, s.config.gyro_bias, sizeof(out->gyro_bias));
+    out->calibration_samples = s.calibration_count;
+    snprintf(out->calibration_reason, sizeof(out->calibration_reason), "%s", s.calibration_reason);
+    memcpy(out->adc_valid, s.config.adc_valid, sizeof(out->adc_valid));
+    memcpy(out->adc_enabled, s.config.adc_enabled, sizeof(out->adc_enabled));
+    memcpy(out->adc_dry, s.config.adc_dry, sizeof(out->adc_dry));
+    memcpy(out->adc_wet, s.config.adc_wet, sizeof(out->adc_wet));
+    memcpy(out->adc_threshold, s.config.adc_threshold, sizeof(out->adc_threshold));
+    for (int i = 0; i < 2; ++i) out->adc_duration_s[i] = s.config.adc_seconds[i];
+    memcpy(out->tilt_threshold, s.config.tilt_threshold, sizeof(out->tilt_threshold));
+    for (int i = 0; i < 3; ++i) out->tilt_duration_s[i] = s.config.tilt_seconds[i];
+    for (int i = 0; i < 2; ++i) out->adc_wetness[i] = wetness(i);
+    snprintf(out->gps_status, sizeof(out->gps_status), "%s",
+        !s.fix_us ? "UNAVAILABLE" :
+        s.gps_fix && now - s.fix_us <= GPS_FRESH_US ? "FRESH" : "LAST_KNOWN");
+    out->satellites = s.satellites;
+    if (s.fix_us) {
+        out->latitude = s.latitude;
+        out->longitude = s.longitude;
+        out->fix_age_s = now >= s.fix_us ? (now - s.fix_us) / 1000000 : -1;
+    }
+    out->event_queue_depth = s.delivery_count;
+    out->event_queue_discarded = s.delivery_discarded;
+    xSemaphoreGive(s.lock);
+}
+
+size_t slide_alerts_copy_events(slide_alert_event_t *out, size_t capacity)
+{
+    if (!out || !capacity || !s.lock) return 0;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    const size_t count = s.event_count < capacity ? s.event_count : capacity;
+    for (size_t i = 0; i < count; ++i) {
+        const event_t *source = &s.events[i];
+        copy_event(source, &out[i]);
+    }
+    xSemaphoreGive(s.lock);
+    return count;
+}
+
+bool slide_alerts_delivery_peek(slide_alert_event_t *out)
+{
+    if (!out || !s.lock) return false;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    const bool available = s.delivery_count > 0;
+    if (available) *out = s.delivery_queue[s.delivery_head];
+    xSemaphoreGive(s.lock);
+    return available;
+}
+
+bool slide_alerts_delivery_ack(uint32_t id, uint32_t revision)
+{
+    if (!s.lock) return false;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    bool acknowledged = false;
+    if (s.delivery_count > 0) {
+        const slide_alert_event_t *head = &s.delivery_queue[s.delivery_head];
+        if (head->id == id && head->revision == revision) {
+            memset(&s.delivery_queue[s.delivery_head], 0, sizeof(s.delivery_queue[s.delivery_head]));
+            s.delivery_head = (s.delivery_head + 1) % DELIVERY_QUEUE_SIZE;
+            --s.delivery_count;
+            acknowledged = true;
+        }
+    }
+    xSemaphoreGive(s.lock);
+    return acknowledged;
+}
+
 static bool append(char *out, size_t cap, size_t *used, const char *format, ...)
 {
     if (*used >= cap) return false;
@@ -508,8 +658,8 @@ size_t slide_alerts_json(char *out, size_t cap, const char *section)
                 snprintf(latitude, sizeof(latitude), "%.6f", e->latitude);
                 snprintf(longitude, sizeof(longitude), "%.6f", e->longitude);
             }
-            ok = append(out, cap, &used, "%s{\"id\":%lu,\"severity\":\"%s\",\"sensor\":\"%s\",\"value\":%.2f,\"threshold\":%.2f,\"duration_s\":%u,\"created_uptime_s\":%lld,\"resolved_uptime_s\":%lld,\"resolved\":%s,\"acknowledged\":%s,\"simulated\":%s,\"gps_status\":\"%s\",\"latitude\":%s,\"longitude\":%s,\"satellites\":%d,\"fix_age_s\":%lld}",
-                i ? "," : "", (unsigned long)e->id, e->severity, e->sensor,
+            ok = append(out, cap, &used, "%s{\"id\":%lu,\"revision\":%lu,\"severity\":\"%s\",\"sensor\":\"%s\",\"value\":%.2f,\"threshold\":%.2f,\"duration_s\":%u,\"created_uptime_s\":%lld,\"resolved_uptime_s\":%lld,\"resolved\":%s,\"acknowledged\":%s,\"simulated\":%s,\"gps_status\":\"%s\",\"latitude\":%s,\"longitude\":%s,\"satellites\":%d,\"fix_age_s\":%lld}",
+                i ? "," : "", (unsigned long)e->id, (unsigned long)e->revision, e->severity, e->sensor,
                 e->value, e->threshold, e->duration_s, (long long)e->created_s,
                 (long long)e->resolved_s, e->resolved ? "true" : "false",
                 e->acknowledged ? "true" : "false",
@@ -528,11 +678,14 @@ size_t slide_alerts_json(char *out, size_t cap, const char *section)
             s.config.adc_valid[1] ? "true" : "false", s.config.adc_dry[1], s.config.adc_wet[1]);
     } else if (!strcmp(section, "settings")) {
         ok = append(out, cap, &used,
-            "{\"test_mode\":%s,\"tilt_threshold\":[%.1f,%.1f,%.1f],\"tilt_duration_s\":[%u,%u,%u],\"soil_threshold\":%.1f,\"rain_threshold\":%.1f,\"soil_enabled\":%s,\"rain_enabled\":%s,\"adc_duration_s\":[%u,%u]}",
+            "{\"test_mode\":%s,\"tilt_threshold\":[%.1f,%.1f,%.1f],\"tilt_duration_s\":[%u,%u,%u],\"adc_threshold\":[%.1f,%.1f],\"adc_duration_s\":[%u,%u],\"adc_enabled\":[%s,%s],\"soil_threshold\":%.1f,\"rain_threshold\":%.1f,\"soil_enabled\":%s,\"rain_enabled\":%s}",
             s.test_mode ? "true" : "false", s.config.tilt_threshold[0], s.config.tilt_threshold[1], s.config.tilt_threshold[2],
             s.config.tilt_seconds[0], s.config.tilt_seconds[1], s.config.tilt_seconds[2],
-            s.config.adc_threshold[0], s.config.adc_threshold[1], s.config.adc_enabled[0] ? "true" : "false",
-            s.config.adc_enabled[1] ? "true" : "false", s.config.adc_seconds[0], s.config.adc_seconds[1]);
+            s.config.adc_threshold[0], s.config.adc_threshold[1],
+            s.config.adc_seconds[0], s.config.adc_seconds[1],
+            s.config.adc_enabled[0] ? "true" : "false", s.config.adc_enabled[1] ? "true" : "false",
+            s.config.adc_threshold[0], s.config.adc_threshold[1],
+            s.config.adc_enabled[0] ? "true" : "false", s.config.adc_enabled[1] ? "true" : "false");
     } else if (!strcmp(section, "gps")) {
         const int64_t age = s.fix_us ? (now - s.fix_us) / 1000000 : -1;
         const char *status = !s.fix_us ? "UNAVAILABLE" :

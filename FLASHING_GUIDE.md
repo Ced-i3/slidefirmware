@@ -1,0 +1,9 @@
+# First build, flash and setup
+
+1. Install Git and ESP-IDF 6.1 with the ESP32 toolchain, and open the ESP-IDF terminal. On Windows use Espressif Installation Manager's ESP-IDF terminal; on Linux/macOS source the installation's `export.sh`. Run `idf.py --version`.
+2. Clone the feature branch and prepare the private local configuration as described in BUILDING.md. Obtain authorized credentials from the server administrator. Keep GSM disabled for the initial build.
+3. The included `sdkconfig` already selects target ESP32. Run `idf.py build`. Fix any errors before connecting hardware. Confirm the image fits the physical device's flash and partition layout. Avoid `set-target` on the configured checkout because it can regenerate the partition settings.
+4. With permission to program the board, connect USB. On Windows find the assigned COM port in Device Manager under Ports; on Linux/macOS identify the serial device using your OS tools. Close other serial monitors.
+5. In the activated terminal run `idf.py -p COM7 flash monitor`, replacing `COM7` with the actual port (for example `/dev/ttyUSB0` on Linux). To monitor without flashing use `idf.py -p COM7 monitor`; exit with Ctrl+]. If ESP-IDF asks for boot mode, follow the board's BOOT/RESET procedure. Do not erase flash routinely: NVS contains settings.
+6. Find the displayed `SLIDE-SETUP-XXXX` network and setup key on the LCD. Join it, open `http://192.168.4.1`, scan/select your Wi-Fi network, enter its credentials and the allowed HTTPS API base, then submit. Use a trusted device on the protected network. Rejoin your regular Wi-Fi after setup. Monitor for `Authenticated HTTPS service verified` and check the authorized station in the website; these are observations to make, not assumed results.
+7. After confirming sensor and Wi-Fi behavior, follow WIRING.md and GSM_SETUP.md for separate hardware validation and a separately authorized test SMS. Never assume acceptance means delivery.
